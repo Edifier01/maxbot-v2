@@ -19,6 +19,7 @@ from .sender import DispatchPaused
 logger = logging.getLogger(__name__)
 HISTORY_PAGE_SIZE = 50
 MAX_HISTORY_PAGE_SIZE = 800
+DISPATCH_BATCH_SIZE = 24
 RETRY_MS = 60_000
 ACTIVE_ACCOUNT = "a.status='active' AND a.auth_state='authenticated' AND a.lifecycle='active'"
 
@@ -472,8 +473,8 @@ class ChannelReactionWorker:
     def _queue_post(db: sqlite3.Connection, config_id: int, chat_id: int, post) -> None:
         stamp = post.published_at_ms
         db.execute(
-            "INSERT OR IGNORE INTO channel_reaction_operations(config_id,account_id,chat_id,post_id,published_at_ms) "
-            "SELECT s.config_id,s.account_id,?,?,? FROM channel_subscriptions s "
+            "INSERT OR IGNORE INTO channel_reaction_operations(config_id,account_id,chat_id,post_id,published_at_ms,read_due_ms) "
+            "SELECT s.config_id,s.account_id,?,?,?,0 FROM channel_subscriptions s "
             "JOIN accounts a ON a.id=s.account_id WHERE s.config_id=? AND s.status='subscribed' "
             "AND a.lifecycle='active' AND s.joined_at_ms<? AND NOT EXISTS (SELECT 1 FROM channel_reaction_pauses p "
             "WHERE p.scope IN (0,s.config_id) AND p.started_at_ms<=? AND (p.resumed_at_ms IS NULL OR ?<p.resumed_at_ms))",
@@ -481,41 +482,93 @@ class ChannelReactionWorker:
         )
 
     async def _dispatch(self, config_id: int, *, allow_partial_history: bool) -> None:
-        with self._db() as db:
-            rows = db.execute(
-                f"SELECT o.* FROM channel_reaction_operations o JOIN accounts a ON a.id=o.account_id "
-                f"JOIN channel_reaction_configs c ON c.id=o.config_id WHERE o.config_id=? "
-                f"AND c.enabled=1 AND c.retired_at_ms IS NULL AND o.next_attempt_ms<=? AND {ACTIVE_ACCOUNT} "
-                "AND ((o.status='queued' AND (c.scan_before_ms IS NULL OR ?) AND NOT EXISTS ("
-                "SELECT 1 FROM channel_reaction_operations u WHERE u.account_id=o.account_id AND u.config_id=o.config_id "
-                "AND u.status IN ('in_flight','unknown'))) OR (o.status='unknown' AND o.inspect_pending=1)) "
-                "ORDER BY o.published_at_ms,o.post_id,o.account_id LIMIT 24",
-                (config_id, _now_ms(), allow_partial_history),
-            ).fetchall()
+        now = _now_ms()
         deferred = set()
-        for row in rows:
-            account_id = row["account_id"]
-            if account_id in deferred:
-                continue
-            try:
-                async with self._session(config_id, account_id, use_proxy=True) as (adapter, guard):
-                    if row["status"] == "unknown":
-                        await self._inspect(row, row["emoji"], adapter, guard)
-                    else:
-                        blocked = await self._react(row, adapter, guard)
-                        if blocked:
+        unavailable_routes = set()
+        after = (None, None, None)
+        reactions_remaining = DISPATCH_BATCH_SIZE
+        while True:
+            rows = self._due_operations(config_id, now, allow_partial_history, after, bool(reactions_remaining))
+            for row in rows:
+                account_id = row["account_id"]
+                reaction_due = bool(row["reaction_due"] and reactions_remaining)
+                if reaction_due:
+                    reactions_remaining -= 1
+                process_reaction = reaction_due and account_id not in deferred
+                if account_id in unavailable_routes or (not row["mark_due"] and not process_reaction):
+                    continue
+                session_open = False
+                try:
+                    async with self._session(config_id, account_id, use_proxy=True) as (adapter, guard):
+                        session_open = True
+                        if row["mark_due"]:
+                            await self._mark_read(row, adapter, guard)
+                        if process_reaction and row["status"] == "unknown":
+                            await self._inspect(row, row["emoji"], adapter, guard)
+                        elif process_reaction and await self._react(row, adapter, guard):
                             deferred.add(account_id)
-            except ChannelWorkPaused:
+                except ChannelWorkPaused:
+                    return
+                except Exception as exc:
+                    retry_at = _now_ms() + RETRY_MS
+                    route_unavailable = not session_open or isinstance(exc, DispatchPaused)
+                    with self._db(write=True) as db:
+                        if route_unavailable:
+                            unavailable_routes.add(account_id)
+                            db.execute(
+                                "UPDATE channel_reaction_operations SET read_due_ms=? "
+                                "WHERE account_id=? AND config_id=? AND read_due_ms<=?",
+                                (retry_at, account_id, config_id, now),
+                            )
+                        if reaction_due or route_unavailable:
+                            deferred.add(account_id)
+                            db.execute(
+                                "UPDATE channel_reaction_operations SET next_attempt_ms=? "
+                                "WHERE account_id=? AND config_id=? AND status IN ('queued','unknown')",
+                                (retry_at, account_id, config_id),
+                            )
+                    logger.info("channel_dispatch_failed account_id=%s error_class=%s", account_id, type(exc).__name__)
+            if len(rows) < DISPATCH_BATCH_SIZE:
                 return
-            except Exception as exc:
-                deferred.add(account_id)
-                with self._db(write=True) as db:
-                    db.execute(
-                        "UPDATE channel_reaction_operations SET next_attempt_ms=? "
-                        "WHERE account_id=? AND config_id=? AND status IN ('queued','unknown')",
-                        (_now_ms() + RETRY_MS, account_id, config_id),
-                    )
-                logger.info("channel_reaction_read_failed account_id=%s error_class=%s", account_id, type(exc).__name__)
+            last = rows[-1]
+            after = (last["published_at_ms"], last["post_id"], last["account_id"])
+
+    def _due_operations(
+        self, config_id: int, now: int, allow_partial_history: bool,
+        after: tuple[int | None, int | None, int | None], include_reactions: bool,
+    ) -> list[sqlite3.Row]:
+        with self._db() as db:
+            return db.execute(
+                "WITH due AS (SELECT o.*, "
+                "(o.read_due_ms<=:now AND o.status NOT IN ('retired','post_unavailable') "
+                "AND (c.scan_before_ms IS NULL OR :allow_partial)) AS mark_due, "
+                "(:include_reactions AND o.next_attempt_ms<=:now AND ((o.status='queued' "
+                "AND (c.scan_before_ms IS NULL OR :allow_partial) AND NOT EXISTS ("
+                "SELECT 1 FROM channel_reaction_operations u WHERE u.account_id=o.account_id AND u.config_id=o.config_id "
+                "AND u.status IN ('in_flight','unknown'))) OR (o.status='unknown' AND o.inspect_pending=1))) AS reaction_due "
+                "FROM channel_reaction_operations o JOIN accounts a ON a.id=o.account_id "
+                "JOIN channel_reaction_configs c ON c.id=o.config_id "
+                f"WHERE o.config_id=:config_id AND c.enabled=1 AND c.retired_at_ms IS NULL AND {ACTIVE_ACCOUNT}) "
+                "SELECT * FROM due WHERE (mark_due OR reaction_due) AND (:after_time IS NULL "
+                "OR (published_at_ms,post_id,account_id)>(:after_time,:after_post,:after_account)) "
+                "ORDER BY published_at_ms,post_id,account_id LIMIT :batch_size",
+                {"config_id": config_id, "now": now, "allow_partial": allow_partial_history,
+                 "after_time": after[0], "after_post": after[1], "after_account": after[2],
+                 "batch_size": DISPATCH_BATCH_SIZE, "include_reactions": include_reactions},
+            ).fetchall()
+
+    async def _mark_read(self, row: sqlite3.Row, adapter, guard) -> None:
+        guard()
+        retry_at = None
+        try:
+            await adapter.mark_channel_post_read(row["chat_id"], row["post_id"])
+        except (ChannelWorkPaused, DispatchPaused):
+            raise
+        except Exception as exc:
+            retry_at = _now_ms() + RETRY_MS
+            logger.info("channel_post_mark_failed account_id=%s error_class=%s", row["account_id"], type(exc).__name__)
+        with self._db(write=True) as db:
+            db.execute("UPDATE channel_reaction_operations SET read_due_ms=? WHERE id=?", (retry_at, row["id"]))
 
     async def _inspect(self, row: sqlite3.Row, emoji: str | None, adapter, guard) -> bool:
         guard()
@@ -544,7 +597,7 @@ class ChannelReactionWorker:
             if str(exc) != "channel_post_unavailable":
                 raise
             with self._db(write=True) as db:
-                db.execute("UPDATE channel_reaction_operations SET status='post_unavailable' WHERE id=? AND status='queued'",
+                db.execute("UPDATE channel_reaction_operations SET status='post_unavailable',read_due_ms=NULL WHERE id=? AND status='queued'",
                            (row["id"],))
             return False
         with self._db(write=True) as db:

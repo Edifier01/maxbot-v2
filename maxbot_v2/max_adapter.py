@@ -407,6 +407,9 @@ class PyMaxAdapter:
             raise LookupError("channel_post_unavailable")
         return getattr(post.reaction_info, "your_reaction", None)
 
+    async def mark_channel_post_read(self, chat_id: int, post_id: int) -> None:
+        await self.client.read_message(chat_id=chat_id, message_id=post_id)
+
     async def write_channel_reaction(self, chat_id: int, post_id: int, emoji: str) -> str | None:
         reaction = await self.client.add_reaction(chat_id=chat_id, message_id=post_id, reaction=emoji)
         return getattr(reaction, "your_reaction", None)

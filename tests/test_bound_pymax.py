@@ -47,6 +47,18 @@ def test_channel_adapter_reads_only_publications_and_checks_own_reaction():
     asyncio.run(scenario())
 
 
+def test_channel_adapter_marks_the_requested_post_as_read():
+    calls = []
+
+    async def read_message(*, message_id, chat_id):
+        calls.append((chat_id, message_id))
+        return SimpleNamespace(unread=0, mark=1_000)
+
+    adapter = PyMaxAdapter(SimpleNamespace(read_message=read_message))
+    asyncio.run(adapter.mark_channel_post_read(-10, 1))
+    assert calls == [(-10, 1)]
+
+
 def test_channel_adapter_resolves_public_link_without_joining():
     async def invoke(opcode, payload):
         assert opcode == Opcode.LINK_INFO

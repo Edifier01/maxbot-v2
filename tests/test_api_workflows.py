@@ -209,8 +209,12 @@ def test_channel_reads_and_writes_only_through_the_account_verified_proxy(tmp_pa
 
         async def read_channel_reaction(self, chat_id, post_id):
             self.validate()
-            calls.append(("read", chat_id, post_id))
+            calls.append(("read_reaction", chat_id, post_id))
             return None
+
+        async def mark_channel_post_read(self, chat_id, post_id):
+            self.validate()
+            calls.append(("mark_read", chat_id, post_id))
 
         async def write_channel_reaction(self, chat_id, post_id, emoji):
             self.validate()
@@ -242,7 +246,7 @@ def test_channel_reads_and_writes_only_through_the_account_verified_proxy(tmp_pa
     assert calls == []
     check_and_enable_fake_proxies(owner, new_pool, headers, [proxy_id], monkeypatch)
     asyncio.run(worker.run_once())
-    assert calls == [("history", -42), ("read", -42, 81), ("write", -42, 81)]
+    assert calls == [("history", -42), ("mark_read", -42, 81), ("read_reaction", -42, 81), ("write", -42, 81)]
 
 
 def test_unknown_channel_reaction_blocks_deletion_until_owner_reconciles(tmp_path, monkeypatch):
