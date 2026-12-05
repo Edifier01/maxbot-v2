@@ -291,6 +291,7 @@ CREATE TABLE IF NOT EXISTS channel_reaction_operations (
     emoji TEXT,
     next_attempt_ms INTEGER NOT NULL DEFAULT 0,
     inspect_pending INTEGER NOT NULL DEFAULT 0 CHECK(inspect_pending IN (0,1)),
+    read_due_ms INTEGER,
     UNIQUE(account_id,chat_id,post_id)
 );
 CREATE INDEX IF NOT EXISTS idx_channel_reaction_op_config ON channel_reaction_operations(config_id,status,next_attempt_ms);
@@ -369,6 +370,9 @@ def initialize(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE operations ADD COLUMN destination_chat_id TEXT")
     if "dispatch_finished_at" not in operation_columns:
         connection.execute("ALTER TABLE operations ADD COLUMN dispatch_finished_at TEXT")
+    channel_columns = {row[1] for row in connection.execute("PRAGMA table_info(channel_reaction_operations)")}
+    if "read_due_ms" not in channel_columns:
+        connection.execute("ALTER TABLE channel_reaction_operations ADD COLUMN read_due_ms INTEGER")
     connection.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_in_flight ON operations(destination_chat_id) "
         "WHERE destination_chat_id IS NOT NULL AND status='in_flight'"

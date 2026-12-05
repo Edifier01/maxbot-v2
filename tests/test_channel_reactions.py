@@ -44,10 +44,14 @@ class FakeMax:
         self.subscribed = set()
         self.joins = []
         self.history = []
+        self.read_marks = []
+        self.unavailable_reads = set()
+        self.finish_read = None
         self.writes = []
         self.reactions = {}
         self.timeout = False
         self.no_proxy_for = set()
+        self.proxy_failures = []
         self.join_pause = None
         self.write_pause = None
         self.failed_confirmation = False
@@ -56,6 +60,7 @@ class FakeMax:
     async def open_adapter(self, account_id, *, use_proxy, before_network_action):
         before_network_action()
         if use_proxy and account_id in self.no_proxy_for:
+            self.proxy_failures.append(account_id)
             raise OSError("proxy is gone")
         return FakeAdapter(self, account_id, use_proxy, before_network_action)
 
@@ -103,6 +108,17 @@ class FakeAdapter:
         self.guard()
         assert self.use_proxy and chat_id == self.max.chat_id
         return self.max.reactions.get((self.account_id, post_id))
+
+    async def mark_channel_post_read(self, chat_id, post_id):
+        self.guard()
+        assert self.use_proxy and chat_id == self.max.chat_id
+        self.max.read_marks.append(("start", self.account_id, post_id))
+        await asyncio.sleep(0)
+        if (self.account_id, post_id) in self.max.unavailable_reads:
+            raise TimeoutError
+        self.max.read_marks.append(("finish", self.account_id, post_id))
+        if self.max.finish_read:
+            self.max.finish_read()
 
     async def write_channel_reaction(self, chat_id, post_id, emoji):
         self.guard()
@@ -192,6 +208,154 @@ def test_subscribe_after_group_confirmation_reject_wrong_type_and_preserve_group
         }
 
 
+@pytest.mark.parametrize("account_count", [2, 25])
+def test_new_post_is_marked_read_by_each_account_in_sequence(tmp_path, monkeypatch, account_count):
+    path = database(tmp_path)
+    clock = 1_000
+    monkeypatch.setattr(channels, "_now_ms", lambda: clock)
+    server = FakeMax()
+    worker = channels.ChannelReactionWorker(path, server.open_adapter)
+
+    with closing(connect(path)) as db:
+        configure(db)
+        for account_id in range(account_count, 0, -1):
+            add_account(db, account_id)
+        for _ in range(3):
+            asyncio.run(worker.run_once())
+        set_run(db, False)
+
+    clock = 1_300
+    server.history = [post(9, 900), post(10, 1_100)]
+    server.reactions[2, 10] = "🔥"
+    asyncio.run(worker.run_once())
+    expected = [
+        (event, account_id, 10)
+        for account_id in range(1, account_count + 1)
+        for event in ("start", "finish")
+    ]
+    assert server.read_marks == expected
+    assert server.reactions[2, 10] == "🔥"
+
+    asyncio.run(worker.run_once())
+    assert server.read_marks == expected
+
+
+def test_read_retry_does_not_delay_or_repeat_reactions(tmp_path, monkeypatch):
+    path = database(tmp_path)
+    clock = 1_000
+    monkeypatch.setattr(channels, "_now_ms", lambda: clock)
+    server = FakeMax()
+    worker = channels.ChannelReactionWorker(path, server.open_adapter)
+    with closing(connect(path)) as db:
+        configure(db)
+        add_account(db, 1)
+        add_account(db, 2)
+        asyncio.run(worker.run_once())
+        set_run(db, False)
+
+    clock = 1_300
+    server.history = [post(10, 1_100)]
+    server.unavailable_reads.add((1, 10))
+    asyncio.run(worker.run_once())
+    assert [(account, post_id) for account, post_id, _ in server.writes] == [(1, 10), (2, 10)]
+    assert server.read_marks == [("start", 1, 10), ("start", 2, 10), ("finish", 2, 10)]
+
+    clock = 100_000
+    server.unavailable_reads.clear()
+    asyncio.run(channels.ChannelReactionWorker(path, server.open_adapter).run_once())
+    assert server.read_marks[-2:] == [("start", 1, 10), ("finish", 1, 10)]
+    assert len(server.read_marks) == 5
+    assert len(server.writes) == 2
+
+
+def test_unresolved_reaction_does_not_block_reading_the_next_post(tmp_path, monkeypatch):
+    path = database(tmp_path)
+    clock = 1_000
+    monkeypatch.setattr(channels, "_now_ms", lambda: clock)
+    server = FakeMax()
+    worker = channels.ChannelReactionWorker(path, server.open_adapter)
+    with closing(connect(path)) as db:
+        configure(db)
+        add_account(db, 1)
+        asyncio.run(worker.run_once())
+        set_run(db, False)
+
+    clock = 1_200
+    server.history = [post(10, 1_100)]
+    server.timeout = True
+    asyncio.run(worker.run_once())
+
+    clock = 1_500
+    server.history.append(post(11, 1_400))
+    asyncio.run(worker.run_once())
+    assert [(account, post_id) for account, post_id, _ in server.writes] == [(1, 10)]
+    assert server.read_marks == [
+        ("start", 1, 10), ("finish", 1, 10),
+        ("start", 1, 11), ("finish", 1, 11),
+    ]
+
+
+def test_unavailable_route_is_deferred_once_per_account(tmp_path, monkeypatch):
+    path = database(tmp_path)
+    clock = 1_000
+    monkeypatch.setattr(channels, "_now_ms", lambda: clock)
+    server = FakeMax()
+    worker = channels.ChannelReactionWorker(path, server.open_adapter)
+    with closing(connect(path)) as db:
+        configure(db)
+        add_account(db, 1)
+        add_account(db, 2)
+        asyncio.run(worker.run_once())
+        set_run(db, False)
+
+    server.no_proxy_for.add(2)
+    clock = 1_500
+    server.history = [post(10, 1_100), post(11, 1_200), post(12, 1_300)]
+    asyncio.run(worker.run_once())
+    assert server.proxy_failures == [2]
+    assert [(account, post_id) for event, account, post_id in server.read_marks if event == "finish"] == [
+        (1, 10), (1, 11), (1, 12),
+    ]
+
+    server.no_proxy_for.clear()
+    clock = 100_000
+    asyncio.run(worker.run_once())
+    assert [(account, post_id) for event, account, post_id in server.read_marks if event == "finish"] == [
+        (1, 10), (1, 11), (1, 12), (2, 10), (2, 11), (2, 12),
+    ]
+
+
+def test_stop_during_read_waits_for_resume_without_repeating_the_mark(tmp_path, monkeypatch):
+    path = database(tmp_path)
+    clock = 1_000
+    monkeypatch.setattr(channels, "_now_ms", lambda: clock)
+    server = FakeMax()
+    worker = channels.ChannelReactionWorker(path, server.open_adapter)
+    with closing(connect(path)) as db:
+        configure(db)
+        add_account(db, 1)
+        add_account(db, 2)
+        asyncio.run(worker.run_once())
+        set_run(db, False)
+
+        clock = 1_300
+        server.history = [post(10, 1_100)]
+        server.finish_read = lambda: set_run(db, True)
+        asyncio.run(worker.run_once())
+        assert server.read_marks == [("start", 1, 10), ("finish", 1, 10)]
+        assert not server.writes
+
+        clock = 1_500
+        server.finish_read = None
+        set_run(db, False)
+        asyncio.run(worker.run_once())
+        assert server.read_marks == [
+            ("start", 1, 10), ("finish", 1, 10),
+            ("start", 2, 10), ("finish", 2, 10),
+        ]
+        assert [(account, post_id) for account, post_id, _ in server.writes] == [(1, 10), (2, 10)]
+
+
 def test_new_publications_manual_pause_and_restart(tmp_path, monkeypatch):
     path = database(tmp_path)
     clock = 1_000
@@ -233,6 +397,7 @@ def test_new_publications_manual_pause_and_restart(tmp_path, monkeypatch):
         asyncio.run(worker.run_once())
         asyncio.run(worker.run_once())
         assert [msg for _, msg, _ in server.writes] == [2, 4, 4, 5, 5, 7, 7]
+        assert [msg for event, _, msg in server.read_marks if event == "finish"] == [2, 2, 4, 4, 5, 5, 7, 7]
 
 
 def test_unknown_is_never_written_twice_and_can_be_reconciled(tmp_path, monkeypatch):
