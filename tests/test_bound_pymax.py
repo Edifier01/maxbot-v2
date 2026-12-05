@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sqlite3
 from contextlib import closing
 from importlib.metadata import version
@@ -205,6 +206,156 @@ def test_bound_pymax_reports_only_definite_cloud_password_verdicts(tmp_path, mon
     asyncio.run(check())
 
 
+
+@pytest.mark.parametrize(
+    ("opcode", "payload", "field"),
+    [
+        (
+            Opcode.LOGIN,
+            {
+                "profile": {"contact": {"id": 7}},
+                "token": "fixture-token",
+                "time": 900,
+                "contacts": [{"id": 8}],
+                "chats": [{
+                    "id": 1, "type": "CHAT", "status": "ACTIVE", "owner": 7,
+                    "lastMessage": {
+                        "id": 2, "time": 800, "type": "USER",
+                        "link": {"type": "REPLY", "message": {"id": 3, "time": 700, "type": "USER"}},
+                    },
+                }],
+                "messages": {"fixture-private-key": []},
+            },
+            "chats.*.lastMessage.link.*.chatId",
+        ),
+        (
+            Opcode.LOGIN2,
+            {"profile": {"contact": {"id": 7}}, "contactInfos": [{"id": "fixture-private-value"}]},
+            "contactInfos.*.id",
+        ),
+    ],
+)
+def test_bound_pymax_recovers_login_with_malformed_sync_collections(tmp_path, monkeypatch, caplog, opcode, payload, field):
+    from pymax.types.domain.login import LoginResponse, Login2Response
+
+    monkeypatch.setattr(logging.getLogger("maxbot_v2"), "propagate", True)
+
+    vault = EncryptedSessionFile(35, durable_dir=tmp_path / "encrypted", runtime_dir=tmp_path / "runtime", box=SecretBox(SecretBox.generate_key()))
+    adapter = PyMaxAdapter.create(phone="+70000000035", source_ip="62.109.20.186", session_vault=vault)
+    requests = []
+
+    async def request(_manager, frame, **_kwargs):
+        requests.append(frame.opcode)
+        return InboundFrame(opcode=opcode, cmd=Command.RESPONSE, payload=payload)
+
+    monkeypatch.setattr(ConnectionManager, "request", request)
+
+    async def login():
+        await adapter.client._ensure_runtime()
+        reply = await adapter.client._app.invoke(opcode, {})
+        model = LoginResponse if opcode == Opcode.LOGIN else Login2Response
+        return model.model_validate(reply.payload)
+
+    result = asyncio.run(login())
+    assert result.profile.contact.id == 7
+    assert requests == [opcode]
+    assert field in caplog.text
+    assert "fixture-private-key" not in caplog.text
+    assert "fixture-private-value" not in caplog.text
+    assert "fixture-token" not in caplog.text
+    if opcode == Opcode.LOGIN:
+        assert result.token == "fixture-token"
+        assert result.chats == []
+        assert result.messages == {}
+        assert result.time is None
+        assert [contact.id for contact in result.contacts] == [8]
+    else:
+        assert result.contacts == []
+
+
+@pytest.mark.parametrize("invalid_field", ["profile", "token"])
+def test_bound_pymax_does_not_discard_invalid_login_identity(tmp_path, monkeypatch, caplog, invalid_field):
+    from pydantic import ValidationError
+    from pymax.types.domain.login import LoginResponse
+
+    vault = EncryptedSessionFile(36, durable_dir=tmp_path / "encrypted", runtime_dir=tmp_path / "runtime", box=SecretBox(SecretBox.generate_key()))
+    adapter = PyMaxAdapter.create(phone="+70000000036", source_ip="62.109.20.186", session_vault=vault)
+    payload = {"profile": {"contact": {"id": 7}}, "token": "fixture-token", "chats": [None]}
+    payload[invalid_field] = {"fixture-private-key": "fixture-private-value"}
+
+    async def request(_manager, frame, **_kwargs):
+        return InboundFrame(opcode=frame.opcode, cmd=Command.RESPONSE, payload=payload)
+
+    monkeypatch.setattr(ConnectionManager, "request", request)
+
+    async def login():
+        await adapter.client._ensure_runtime()
+        reply = await adapter.client._app.invoke(Opcode.LOGIN, {})
+        assert reply.payload == payload
+        LoginResponse.model_validate(reply.payload)
+
+    with pytest.raises(ValidationError):
+        asyncio.run(login())
+    assert invalid_field in caplog.text
+    assert "fixture-private-key" not in caplog.text
+    assert "fixture-private-value" not in caplog.text
+    assert "fixture-token" not in caplog.text
+
+
+
+def test_sms_auth_flow_saves_a_session_after_skipping_malformed_login_history(tmp_path, monkeypatch):
+    vault = EncryptedSessionFile(37, durable_dir=tmp_path / "encrypted", runtime_dir=tmp_path / "runtime", box=SecretBox(SecretBox.generate_key()))
+    requests = []
+
+    class Provider:
+        async def get_code(self, _phone):
+            return "123456"
+
+        async def get_password(self, _hint=None):
+            return "fixture-password"
+
+    adapter = PyMaxAdapter.create(
+        phone="+70000000037", source_ip="62.109.20.186", session_vault=vault,
+        code_provider=Provider(), password_provider=Provider(),
+    )
+    replies = {
+        Opcode.SESSION_INIT: {"callsSeed": 42},
+        Opcode.AUTH_REQUEST: {
+            "token": "fixture-request", "codeLength": 6, "requestMaxDuration": 300,
+            "requestCountLeft": 2, "altActionDuration": 30,
+        },
+        Opcode.AUTH: {"passwordChallenge": {"trackId": "fixture-track"}},
+        Opcode.AUTH_LOGIN_CHECK_PASSWORD: {"tokenAttrs": {"LOGIN": {"token": "fixture-session"}}},
+        Opcode.LOGIN: {"profile": {"contact": {"id": 7}}, "messages": {"1": [{"id": 2, "type": "USER"}]}},
+        Opcode.PING: {},
+    }
+
+    async def open_connection(_manager):
+        pass
+
+    async def request(_manager, frame, **_kwargs):
+        opcode = Opcode(frame.opcode)
+        requests.append(opcode)
+        return InboundFrame(opcode=opcode, cmd=Command.RESPONSE, payload=replies[opcode])
+
+    monkeypatch.setattr(ConnectionManager, "open", open_connection)
+    monkeypatch.setattr(ConnectionManager, "request", request)
+
+    async def login():
+        try:
+            await adapter.connect()
+            assert adapter.client.me.contact.id == 7
+            assert adapter.persist_session_snapshot()
+        finally:
+            await adapter.close()
+
+    asyncio.run(login())
+    assert [opcode for opcode in requests if opcode != Opcode.PING] == [
+        Opcode.SESSION_INIT, Opcode.AUTH_REQUEST, Opcode.AUTH, Opcode.AUTH_LOGIN_CHECK_PASSWORD, Opcode.LOGIN,
+    ]
+    assert vault.has_saved_session_token()
+
+
 def test_legacy_ip_is_rejected_before_opening_session(tmp_path):
     vault = EncryptedSessionFile(11, durable_dir=tmp_path / "encrypted", runtime_dir=tmp_path / "runtime", box=SecretBox(SecretBox.generate_key()))
     with pytest.raises(AdapterUnavailable, match="ip_assignment_required"):
@@ -398,6 +549,7 @@ def test_auth_opcode_to_safe_diagnostic_stage_mapping():
     assert PyMaxAdapter.auth_stage_for_opcode(18) == "otp"
     assert PyMaxAdapter.auth_stage_for_opcode(115) == "two_factor"
     assert PyMaxAdapter.auth_stage_for_opcode(19) == "login"
+    assert PyMaxAdapter.auth_stage_for_opcode(Opcode.LOGIN2) == "login2"
     assert PyMaxAdapter.auth_stage_for_opcode(16) == "profile"
     assert PyMaxAdapter.auth_stage_for_opcode(56) == "resolve_group"
     assert PyMaxAdapter.auth_stage_for_opcode(57) == "join_group"
