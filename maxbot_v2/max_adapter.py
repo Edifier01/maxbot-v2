@@ -5,17 +5,27 @@ import logging
 import socket
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cache
 from importlib.metadata import version
 from ssl import SSLContext
 from time import perf_counter
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, get_args
 from urllib.parse import unquote, urlsplit
+
+from pydantic import BaseModel, ValidationError
+from pydantic_core import ErrorType
 
 from .egress import allowed_address
 from .send_proxies import allowed_proxy_address, normalize_proxy_url
 from .session_vault import EncryptedSessionFile
 
 
+if TYPE_CHECKING:
+    from pymax.protocol import InboundFrame
+
+
+logger = logging.getLogger(__name__)
+VALIDATION_ERROR_TYPES = frozenset(get_args(ErrorType))
 REQUIRED_PYMAX_VERSION = "2.5.0"
 SEND_PROXY_CONNECT_TIMEOUT = 7
 # python-socks 3.2.2 wraps these SOCKS5 authentication replies without a reply code.
@@ -27,6 +37,44 @@ CLOUD_PASSWORD_REJECTIONS = frozenset({
     "fail_wrong_password", "wrong_password", "incorrect_password", "invalid_password", "password_rejected",
     "wrong password", "incorrect password", "invalid password", "неверный пароль", "неправильный пароль",
 })
+
+
+@cache
+def _schema_field_names(model: type[BaseModel]) -> frozenset[str]:
+    schema = model.model_json_schema(mode="validation")
+    return frozenset(
+        name
+        for definition in (schema, *schema.get("$defs", {}).values())
+        for name in definition.get("properties", {})
+    )
+
+
+def _validate_startup_sync(response: InboundFrame, model: type[BaseModel], sync_fields: frozenset[str]) -> InboundFrame:
+    """Recover from schema errors confined to optional startup sync collections."""
+    try:
+        model.model_validate(response.payload)
+    except ValidationError as exc:
+        issues = exc.errors(include_url=False, include_context=False, include_input=False)
+        invalid_fields = {issue["loc"][0] if issue["loc"] else None for issue in issues}
+        can_discard = bool(invalid_fields) and invalid_fields <= sync_fields and "error" not in response.payload
+        schema_fields = _schema_field_names(model)
+        paths = []
+        for issue in issues[:5]:
+            path = ".".join(part if part in schema_fields else "*" for part in issue["loc"][:16])
+            kind = issue["type"] if issue["type"] in VALIDATION_ERROR_TYPES else "unknown"
+            paths.append(f"{path or '*'}:{kind}")
+        logger.warning(
+            "max_login_validation model=%s result=%s issue_count=%d fields=%s", model.__name__,
+            "sync_skipped" if can_discard else "rejected", len(issues), ",".join(paths),
+        )
+        if can_discard:
+            if "contactInfos" in sync_fields:
+                invalid_fields.update({"contacts", "contactInfos"})
+            # Keep this LOGIN response from advancing the sync cursor.
+            invalid_fields.add("time")
+            payload = {key: value for key, value in response.payload.items() if key not in invalid_fields}
+            return response.model_copy(update={"payload": payload})
+    return response
 
 
 class AdapterUnavailable(RuntimeError):
@@ -167,6 +215,7 @@ class PyMaxAdapter:
             int(Opcode.AUTH): "otp",
             int(Opcode.AUTH_LOGIN_CHECK_PASSWORD): "two_factor",
             int(Opcode.LOGIN): "login",
+            int(Opcode.LOGIN2): "login2",
             int(Opcode.PROFILE): "profile",
             int(Opcode.CHAT_CHECK_LINK): "resolve_group",
             int(Opcode.CHAT_JOIN): "join_group",
@@ -228,10 +277,11 @@ class PyMaxAdapter:
             from pymax import Client, ExtraConfig
             from pymax.connection import ConnectionManager
             from pymax.connection.readers import TCPReader
-            from pymax.protocol.enums import Command
+            from pymax.protocol.enums import Command, Opcode
             from pymax.protocol.tcp import TcpProtocol
             from pymax.protocol.tcp.framing import TcpPacketFramer
             from pymax.transport.tcp import TCPTransport
+            from pymax.types.domain.login import LoginResponse, Login2Response
         except AdapterUnavailable:
             raise
         except Exception as exc:
@@ -301,6 +351,11 @@ class PyMaxAdapter:
                                 int((perf_counter() - started) * 1000), True,
                                 "ApiError" if rejected else None,
                             )
+                        if response.cmd == Command.RESPONSE:
+                            if frame.opcode == Opcode.LOGIN:
+                                return _validate_startup_sync(response, LoginResponse, frozenset({"chats", "messages", "contacts"}))
+                            if frame.opcode == Opcode.LOGIN2:
+                                return _validate_startup_sync(response, Login2Response, frozenset({"contactInfos", "contacts"}))
                         return response
 
                 return DiagnosticConnectionManager(
