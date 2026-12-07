@@ -403,3 +403,76 @@ def test_dispatch_rechecks_pair_sunday_and_manual_stop(monkeypatch):
     assert _dispatch_block(db, slot).code == "outside_send_day"
     db.execute("UPDATE settings SET value='1' WHERE key='global_stop'")
     assert _dispatch_block(db, slot).code == "run_stopped"
+
+
+@pytest.mark.parametrize(("start_utc", "crossing", "expected_connects", "expected_sends"), [
+    ("04:59:59", None, 0, 0),
+    ("05:00:00", None, 1, 1),
+    ("16:59:59", None, 1, 1),
+    ("17:00:00", None, 0, 0),
+    ("16:59:59", "connect", 1, 0),
+    ("16:59:59", "retry", 1, 0),
+    ("16:59:59", "ack", 1, 1),
+])
+def test_group_message_window(tmp_path, monkeypatch, start_utc, crossing, expected_connects, expected_sends):
+    from maxbot_v2.workers import GroupWorkerManager
+
+    clock = datetime.fromisoformat(f"2026-09-21T{start_utc}+00:00")
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, zone=None):
+            return clock.astimezone(zone)
+
+    monkeypatch.setattr("maxbot_v2.sender.datetime", FixedClock)
+    monkeypatch.setattr("maxbot_v2.workers.datetime", FixedClock)
+    monkeypatch.setattr("maxbot_v2.workers.host_addresses", lambda: {"62.109.20.186"})
+    path = tmp_path / "worker.db"
+    source = seeded_db()
+    slot = seed_slot(source)
+    source.execute("INSERT INTO server_ips(id,address,enabled,available) VALUES(1,'62.109.20.186',1,1)")
+    source.execute("INSERT INTO ip_assignments(account_id,ip_id) VALUES(1,1)")
+    source.execute("UPDATE settings SET value='0' WHERE key='global_stop'")
+    db = connect(path)
+    source.backup(db)
+    source.close()
+
+    connects = sends = 0
+
+    class Provider:
+        async def send_message(self, **kwargs):
+            nonlocal sends, clock
+            sends += 1
+            if crossing == "ack":
+                clock += timedelta(seconds=1)
+            return Ack("fixture")
+
+    async def open_provider(_slot):
+        nonlocal connects, clock
+        connects += 1
+        if crossing == "connect":
+            clock += timedelta(seconds=1)
+        if crossing == "retry" and connects == 1:
+            raise OSError("fixture")
+        return Provider()
+
+    async def sleep(seconds):
+        nonlocal clock
+        if seconds == manager.poll_seconds:
+            manager._stopping.set()
+        else:
+            clock += timedelta(seconds=seconds)
+
+    manager = GroupWorkerManager(path, open_provider, sleep=sleep)
+    try:
+        asyncio.run(manager._group_forever(1))
+        assert (connects, sends) == (expected_connects, expected_sends)
+        if expected_connects == 0:
+            assert db.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 0
+        result = db.execute("SELECT status,error_code FROM weekly_slots WHERE slot_id=?", (slot["slot_id"],)).fetchone()
+        if expected_sends:
+            assert tuple(result) == ("accepted", None)
+        elif crossing:
+            assert tuple(result) == ("queued", "outside_send_window")
+    finally:
+        db.close()

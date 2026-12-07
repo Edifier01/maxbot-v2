@@ -13,7 +13,7 @@ from .sender import DispatchPaused, KnownPreSendFailure, Sender
 from .egress import host_addresses, allowed_address
 from .send_proxies import resume_proxy_blocked_slots
 from .chat_queue import chat_dispatch_wait
-from .scheduling import SCHEDULE_TZ, SEND_DAY_PAIRS, dispatch_quota_reason, resume_quota_blocked_slots
+from .scheduling import SCHEDULE_TZ, SEND_DAY_PAIRS, dispatch_quota_reason, in_send_window, resume_quota_blocked_slots
 
 
 logger = logging.getLogger(__name__)
@@ -123,14 +123,15 @@ class GroupWorkerManager:
                 if _sending_stopped(db):
                     await self.sleep(self.poll_seconds)
                     continue
-                today = datetime.now(SCHEDULE_TZ).date()
+                now = datetime.now(SCHEDULE_TZ)
+                today = now.date()
                 db.execute(
                     "UPDATE weekly_slots SET status='missed',updated_at=CURRENT_TIMESTAMP "
                     "WHERE group_id=? AND scheduled_date<? AND (status='queued' OR "
                     "(status='blocked' AND error_code IN ('daily_limit_reached','weekly_limit_reached')))",
                     (group_id, today.isoformat()),
                 )
-                if today.weekday() == 6:
+                if today.weekday() == 6 or not in_send_window(now):
                     await self.sleep(self.poll_seconds)
                     continue
                 resume_proxy_blocked_slots(db, group_id, today)
@@ -147,7 +148,7 @@ class GroupWorkerManager:
                         return
                     if not self._claim_lease(group_id):
                         break
-                    if _sending_stopped(db):
+                    if _sending_stopped(db) or not in_send_window(datetime.now(SCHEDULE_TZ)):
                         break
                     provider = _RetriedConnectionProvider(
                         self.provider_factory,
@@ -219,6 +220,8 @@ def _dispatch_block(
     if (current_slot["scheduled_date"] != now.date().isoformat()
             or pair is None or now.weekday() not in SEND_DAY_PAIRS[pair]):
         return DispatchPaused("outside_send_day")
+    if not in_send_window(now):
+        return DispatchPaused("outside_send_window")
     return None
 
 

@@ -12,6 +12,10 @@ MESSAGES_PER_DAY = 5
 MESSAGES_PER_WEEK = 2 * MESSAGES_PER_DAY
 
 
+def in_send_window(now: datetime) -> bool:
+    return 8 <= now.astimezone(SCHEDULE_TZ).hour < 20
+
+
 def monday_of(day: date) -> date:
     return day - timedelta(days=day.weekday())
 
