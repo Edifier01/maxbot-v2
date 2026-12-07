@@ -206,7 +206,7 @@ def test_fixed_schedule_and_separate_signup_names(page: Page, local_app, width):
     page.set_viewport_size({"width": width, "height": 900})
     login(page, local_app)
     expect(page.get_by_text("По 5 сообщений в каждый назначенный день", exact=False)).to_be_visible()
-    expect(page.get_by_text("В воскресенье отправок нет", exact=False)).to_be_visible()
+    expect(page.get_by_text("В воскресенье отправок нет. Окно отправки сообщений — с 08:00 до 20:00 по Москве.", exact=False)).to_be_visible()
     expect(page.get_by_role("button", name="Настройки", exact=True)).to_have_count(0)
     pending_ip_list = []
 

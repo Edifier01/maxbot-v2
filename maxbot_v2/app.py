@@ -38,7 +38,7 @@ from .onboarding import (
 from .max_adapter import PyMaxAdapter
 from .egress import assign_ip, assigned_ip, bootstrap_ips, enable_ip, host_addresses, refresh_ips, allowed_address
 from .session_vault import EncryptedSessionFile
-from .scheduling import SCHEDULE_TZ, SEND_DAY_PAIRS, monday_of
+from .scheduling import SCHEDULE_TZ, SEND_DAY_PAIRS, in_send_window, monday_of
 from .workers import GroupWorkerManager, _dispatch_block
 from .sender import DispatchPaused, recover_in_flight
 from .send_proxies import assigned_or_allocate_proxy, normalize_proxy_url
@@ -928,7 +928,7 @@ def create_app(
 
     @app.get("/api/overview")
     def overview(_session: sqlite3.Row = Depends(current_session)) -> dict[str, object]:
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(timezone.utc)
         with db() as connection:
             counts = {
                 "groups": connection.execute("SELECT COUNT(*) FROM groups").fetchone()[0],
@@ -937,7 +937,7 @@ def create_app(
                 "onboarding_attempts": connection.execute(
                     "SELECT COUNT(*) FROM onboarding_sessions s JOIN accounts a ON a.id=s.account_id "
                     "WHERE a.lifecycle='active' AND s.state IN ('starting','requesting_code','waiting_code','verifying_code',"
-                    "'waiting_password','verifying_password','joining_group') AND s.expires_at>?", (now,),
+                    "'waiting_password','verifying_password','joining_group') AND s.expires_at>?", (now.isoformat(),),
                 ).fetchone()[0],
             }
             stopped = connection.execute("SELECT value FROM settings WHERE key='global_stop'").fetchone()[0] == "1"
@@ -959,8 +959,10 @@ def create_app(
             wait_reason = "Нет подключённых аккаунтов с проверенной группой и доступным IP VDS."
         elif not readiness["routed_accounts"]:
             wait_reason = "У подключённых аккаунтов нет проверенных и включённых SOCKS5 для отправки."
-        elif datetime.now(SCHEDULE_TZ).weekday() == 6:
+        elif now.astimezone(SCHEDULE_TZ).weekday() == 6:
             wait_reason = "Работа включена. В воскресенье отправок нет."
+        elif not in_send_window(now):
+            wait_reason = "Работа включена. Сообщения в группы отправляются с 08:00 до 20:00 по Москве в назначенные дни."
         else:
             wait_reason = "Работа включена. Отправки выполняются в назначенные дни по московскому времени."
         return {
